@@ -63,6 +63,22 @@ With the FENIX-WORKSPACE GitHub App configured (the secrets `FENIX_HOMEBREW_APP_
 
 ## Fork release notes
 
+### 0.9.157 - the tour section is Guided tour, and Screenshots and Docs are optional
+
+The repository's pull request template now names its tour section `Guided tour` in place of `Tour`, and holds Screenshots and the one-line Docs entry as commented snippets. A pull request that applies neither renders neither, so no template shows an empty heading. The same template states that the visible sections are Summary, Guided tour, Verified, and Risk, followed by the two collapsed toggles.
+
+The skills say the same. Opening a PR lists those four visible sections and the two toggles, with Screenshots and Docs included only when they apply. `worker.md` carries the same list for a delegated run, and `make-pr-easy-to-review` names `Guided tour` when it points a description at the template's sections.
+
+### 0.9.156 - make-pr-easy-to-review points at the template sections
+
+When `make-pr-easy-to-review` improves a description without touching code, it now names the sections to fill instead of restating a body shape of its own. The summary carries what changed and who it is for and matches the actual diff, the tour lists where to look in review order and names generated or mechanical files in place, the risk line carries a behavior change along with its rollout and rollback, and the verified list gives each check with its result. Issue links, dashboards, and design docs go in the summary and the `Evidence` toggle. The file is the port's first fork of it, so `tools/forks.json` records it.
+
+### 0.9.155 - guided-tour PR template and the body shape the skills state
+
+The repository's pull request template now asks for a guided tour instead of a report. A visible Summary, Tour, Screenshots, Verified, Risk, and Docs run in that order at two or three short sentences each, and the length goes into two collapsed toggles: Evidence holds the issue, the spec or decision, related PRs, what was not verified, and the command log, while Scope and rollout holds what the change covers, leaves out, the tradeoff taken, and the rollout and rollback. The old What and why, Linked issue, Test run, and Checklist sections are gone, so the sections a reviewer reads first are the ones that answer what is different and where to look.
+
+The skills state the same shape. The Opening a PR playbook asks for the template's sections and a title of one clause in the present tense under 72 characters, with no issue key and no trailing period, and it names the eleven types a title may start with, from `feat` to `revert`, in place of upstream's six-heading briefing. `worker.md` carries the same title rule and section list for a delegated run, `technical-writing` says a PR body fills the template's sections and keeps anything longer in the toggles, and poteto-mode opens a PR `## Summary` with the goal rather than `## Why`.
+
 ### 0.9.135 - OpenCode plugin activation stall
 
 `opencode/index.js` awaited `ctx.skill.transform()` inside `setup()`, but OpenCode applies a plugin's skill transforms only after `setup()` resolves. Activation never finished, so every v2 catalog request failed with HTTP 503 "Location plugins did not finish activating", and a client that loaded the plugin, PandaCode included, listed no models. On OpenCode 2.2.7 the request failed after 13.5 s with 0.9.134 and returned 521 models across 7 providers in 4.2 s once `setup()` stopped waiting. A rejected transform now logs and skips routing instead of failing the turn, and `tests/opencode.test.mjs` covers both paths ([#2](https://github.com/fearandesire/pstack-owned/pull/2)).
