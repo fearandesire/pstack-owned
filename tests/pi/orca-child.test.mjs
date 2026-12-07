@@ -9,11 +9,13 @@ import { fileURLToPath } from "node:url";
 import { sessionFile } from "../../plugins/pstack/pi/agents.ts";
 import { envScript } from "../../plugins/pstack/pi/hc-child.ts";
 import { OrcaChild, orcaSession, SETTLE_POLL_MS, settledRun } from "../../plugins/pstack/pi/orca-child.ts";
-import { alive, readEntries, waitFor, withEnv } from "./harness.mjs";
+import { alive, gitRepo, readEntries, waitFor, withEnv } from "./harness.mjs";
+import { expectNoneLeft, recordTimers, stopRecording } from "./timer-recorder.mjs";
 
 const FAKE_ORCA = fileURLToPath(new URL("./fake-orca.mjs", import.meta.url));
 const FAKE_PI = fileURLToPath(new URL("./fake-interactive-pi.mjs", import.meta.url));
 const GRACE = 300;
+afterEach(stopRecording);
 
 const scratch = [];
 const scratchDir = () => {
@@ -37,12 +39,13 @@ const kill = (pid) => {
 };
 const logged = (dir, name) => (existsSync(join(dir, name)) ? readEntries(join(dir, name)) : []);
 
-function launch(prompt, { script = {}, command = FAKE_PI, args = [], env = {}, cwdName = "work" } = {}) {
+function launch(prompt, { script = {}, command = FAKE_PI, args = [], env = {}, cwdName = "work", create, repo = false } = {}) {
   const root = scratchDir();
   const cwd = join(root, cwdName);
   const identity = { sessionDir: join(root, "agents"), sessionId: randomUUID() };
   mkdirSync(cwd);
   mkdirSync(identity.sessionDir);
+  if (repo) gitRepo(cwd);
   writeFileSync(join(root, "script.json"), JSON.stringify({ pollMs: SETTLE_POLL_MS, ...script }));
   process.env.FAKE_ORCA_DIR = root;
   const started = [];
@@ -58,6 +61,7 @@ function launch(prompt, { script = {}, command = FAKE_PI, args = [], env = {}, c
       graceMs: GRACE,
       transcript: () => sessionFile(identity),
       onStart: (pid) => started.push(pid),
+      create,
     },
     prompt,
   );
@@ -128,6 +132,15 @@ describe("OrcaChild", () => {
     await run.child.exited;
   });
 
+  test("a stopped run leaves no grace timer armed once it has exited", async () => {
+    const run = launch("start", { script: { hang: true } });
+    await waitFor(() => run.started.length === 1 && run.pi().length === 2);
+    recordTimers();
+    run.child.end(5000);
+    await run.child.exited;
+    expectNoneLeft();
+  });
+
   test("a steer with no text, which pi's editor would drop, is refused, not typed", async () => {
     const run = launch("start", { script: { hang: true } });
     await waitFor(() => run.started.length === 1 && run.pi().length === 2);
@@ -160,6 +173,41 @@ describe("OrcaChild", () => {
     expect(await run.child.steer("more")).toEqual({ response: undefined, taken: false });
     expect(run.calls("send")).toEqual([]);
   });
+
+  test("a worktree create that Orca never answers fails the run once the call gives up after 60 s, and no tab opens", async () => {
+    const checkouts = [];
+    const run = launch("x", { repo: true, script: { delay: { "worktree create": 120_000 } }, create: { name: "agent-a1", onWorktree: (checkout) => checkouts.push(checkout) } });
+    const exit = await Promise.race([run.child.exited, Bun.sleep(65_000).then(() => "still waiting")]);
+    expect(exit).toMatchObject({ settled: false, errorMessage: "orca worktree create did not answer within 60 s" });
+    expect(checkouts).toEqual([]);
+    expect(run.calls("create").map((argv) => argv[0])).toEqual(["worktree"]);
+    expect(run.leftovers()).toEqual([]);
+  }, 70_000);
+
+  test("end while git reads the parent's HEAD makes no workspace and opens no tab", async () => {
+    const bin = scratchDir();
+    writeFileSync(join(bin, "git"), `#!/bin/sh\n[ "$1" = rev-parse ] && sleep 2\nexec ${Bun.which("git")} "$@"\n`, { mode: 0o755 });
+    const checkouts = [];
+    const run = await withEnv({ PATH: `${bin}:${process.env.PATH}` }, () => launch("x", { repo: true, create: { name: "agent-a1", onWorktree: (checkout) => checkouts.push(checkout) } }));
+    run.child.end(GRACE);
+    const exit = await run.child.exited;
+    expect(exit).toMatchObject({ settled: false, errorMessage: "stopped before its tab opened" });
+    expect(run.calls("create")).toEqual([]);
+    expect(checkouts).toEqual([]);
+    expect(run.started).toEqual([]);
+    expect(run.leftovers()).toEqual([]);
+  }, 15_000);
+
+  test("end while Orca looks the workspace up by name makes no workspace and opens no tab", async () => {
+    const checkouts = [];
+    const run = launch("x", { repo: true, script: { delay: { "worktree show": 1000 } }, create: { name: "agent-a1", onWorktree: (checkout) => checkouts.push(checkout) } });
+    await waitFor(() => run.calls("show").length === 1);
+    run.child.end(GRACE);
+    expect(await run.child.exited).toMatchObject({ settled: false, errorMessage: "stopped before its tab opened" });
+    expect(run.calls("create")).toEqual([]);
+    expect(checkouts).toEqual([]);
+    expect(run.leftovers()).toEqual([]);
+  }, 15_000);
 
   test("end while terminal create hangs returns once the call gives up after 10 s, and no tab runs pi", async () => {
     const run = launch("x", { script: { delay: { "terminal create": 60_000 } } });
