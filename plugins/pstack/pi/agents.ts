@@ -8,9 +8,10 @@ import { Value } from "typebox/value";
 
 import { AGENTS_ENTRY, noticeOf, OUTPUT_CAP_BYTES, statusText, truncateUtf8 } from "./agent-text.ts";
 import type { AgentParams } from "./agent-tools.ts";
-import { type Activity, type AgentChild, alive, type ChildExit, type Fate, PiChild, terminateGroup } from "./child.ts";
+import { type Activity, type AgentChild, alive, type ChildExit, type Fate, type HostCheckout, PiChild, terminateGroup } from "./child.ts";
 import { HcChild, pidOfTerminal } from "./hc-child.ts";
 import { OrcaChild, opensTabs, orcaSession } from "./orca-child.ts";
+import { RexChild, rexSession } from "./rex-child.ts";
 import { t3Brief, T3_ENV_REMOVED, T3Child, t3Host, t3Session, type T3Task } from "./t3-child.ts";
 import { loadAgentTypes } from "./agent-files.ts";
 import { checkEffort, DEPTH_FLAG, GENERAL_PURPOSE, InvalidValueError, projectRoot, PSTACK_STATE_DIR, readSheet, resolveModel, type Settings } from "./config.ts";
@@ -27,7 +28,7 @@ const PARENT_SESSION_ENV = "PI_SUBAGENT_PARENT_SESSION";
 const endedStatus = Type.Union([Type.Literal("completed"), Type.Literal("failed"), Type.Literal("stopped")]);
 type EndedStatus = Static<typeof endedStatus>;
 // Absent on a record an earlier version wrote; such an agent runs as an RPC child.
-const hostSchema = Type.Union([Type.Literal("rpc"), Type.Literal("hc"), Type.Literal("t3"), Type.Literal("orca")]);
+const hostSchema = Type.Union([Type.Literal("rpc"), Type.Literal("hc"), Type.Literal("t3"), Type.Literal("orca"), Type.Literal("rex")]);
 type Host = Static<typeof hostSchema>;
 
 // Fixed when the agent starts and reused by every launch of it, so a resume
@@ -48,6 +49,8 @@ const identitySchema = Type.Object({
   worktree: Type.Optional(worktreeSchema),
   host: Type.Optional(hostSchema),
   t3ThreadId: Type.Optional(Type.String()),
+  // Set when the host makes the agent's checkout; empty until the host reports it.
+  hostWorktree: Type.Optional(Type.Object({ id: Type.Optional(Type.String()), path: Type.Optional(Type.String()), branch: Type.Optional(Type.String()) })),
   startedAt: Type.String(),
 });
 const runningSchema = Type.Object({
@@ -223,13 +226,13 @@ function processPolicy(launcherHolds: (processParentPid: number, record: Running
 }
 
 const processHost = processPolicy((processParentPid, { parentPid }) => processParentPid === parentPid);
-// A terminal's program is a child of its terminal server (herdr-core, Orca), not of the pi that launched it.
+// A terminal's program is a child of its terminal server (herdr-core, Orca, Rex), not of the pi that launched it.
 const terminalHost = processPolicy((_, { parentPid, parentStart }) => {
   // A launcher the system will not describe falls back to the alive check, as one with no recorded start does.
   const launcher = parentStart === undefined ? undefined : inspect(parentPid);
   return launcher ? launcher.start === parentStart : alive(parentPid);
 });
-const hosts: Record<Host, HostPolicy> = { rpc: processHost, hc: terminalHost, orca: terminalHost, t3: t3Host };
+const hosts: Record<Host, HostPolicy> = { rpc: processHost, hc: terminalHost, orca: terminalHost, rex: terminalHost, t3: t3Host };
 const hostOf = (record: RunningRecord): HostPolicy => hosts[record.host ?? "rpc"];
 
 const now = () => new Date().toISOString();
@@ -261,7 +264,7 @@ export class AgentRunner {
     private readonly settings: Settings,
   ) {}
 
-  start(params: AgentParams, ctx: ExtensionContext): RunningRecord {
+  async start(params: AgentParams, ctx: ExtensionContext): Promise<RunningRecord> {
     const type = params.subagent_type || GENERAL_PURPOSE;
     const types = loadAgentTypes(this.settings);
     const def = types.get(type);
@@ -278,16 +281,15 @@ export class AgentRunner {
     const sessionDir = join(state, "agents");
     mkdirSync(sessionDir, { recursive: true });
     const systemPromptFile = def.body ? join(state, "prompts", `${id}.md`) : undefined;
-    const worktree = params.isolation === "worktree" ? planWorktree(ctx.cwd, id) : undefined;
-    // delegate_task runs a task in the session thread's folder, never in the agent's worktree. T3 Code
-    // cannot remove a thread's tools, so a read-only agent and one at the depth limit stay local, where
-    // --exclude-tools enforces them.
-    const t3 = sheet?.t3Host && t3Session() && !worktree && !params.readonly && this.settings.depth + 1 < MAX_SPAWN_DEPTH;
-    const orca = sheet?.orcaHost ? orcaSession(worktree?.repo ?? projectRoot(ctx.cwd)) : undefined;
-    const host: Host = t3 ? "t3"
+    const orca = sheet?.orcaHost ? orcaSession(projectRoot(ctx.cwd)) : undefined;
+    const host: Host = sheet?.t3Host && t3Session() ? "t3"
       : sheet?.hcHost && process.env.HC_TERMINAL_ID ? "hc"
-      : orca && opensTabs(orca) ? "orca"
+      : sheet?.rexHost && rexSession() ? "rex"
+      : orca && (await opensTabs(orca)) ? "orca"
       : "rpc";
+    const isolated = params.isolation === "worktree";
+    const hostIsolates = isolated && (host === "t3" || host === "orca");
+    const worktree = isolated && !hostIsolates ? planWorktree(ctx.cwd, id) : undefined;
     const identity: AgentIdentity = {
       id,
       description: params.description,
@@ -301,6 +303,7 @@ export class AgentRunner {
       cwd: worktree?.path ?? ctx.cwd,
       worktree,
       host,
+      hostWorktree: hostIsolates ? {} : undefined,
       startedAt: now(),
     };
     this.attachSession(ctx);
@@ -309,21 +312,24 @@ export class AgentRunner {
 
   private launch(identity: AgentIdentity, prompt: string, background: boolean): RunningRecord {
     if (this.closed) throw new Error("This session is shutting down; no agent can start.");
-    if ((identity.host === "hc" || identity.host === "orca") && !prompt.trim()) throw new Error("The prompt is empty once trimmed, so the agent would have no task; send the task as text.");
+    if ((identity.host === "hc" || identity.host === "orca" || identity.host === "rex") && !prompt.trim()) throw new Error("The prompt is empty once trimmed, so the agent would have no task; send the task as text.");
+    let created: Worktree | undefined;
+    let spawned: ReturnType<AgentRunner["spawnChild"]>;
     try {
-      // First, so a failure here leaves no worktree or branch behind.
       this.ensureSystemPrompt(identity);
-      if (identity.worktree) ensureWorktree(identity.worktree);
+      if (identity.worktree && ensureWorktree(identity.worktree)) created = identity.worktree;
+      spawned = this.spawnChild(identity, prompt);
     } catch (e) {
+      const cleanup = created && settle(created);
       // A resume that cannot launch leaves the agent's record as its last run ended.
       if (!this.agents.has(identity.id)) {
-        const failed: EndedRecord = { agent: identity, status: "failed", exitCode: null, endedAt: now(), finalText: (e as Error).message };
+        const failed: EndedRecord = { agent: identity, status: "failed", exitCode: null, endedAt: now(), worktreeKept: cleanup?.kept, finalText: (e as Error).message + (cleanup?.note ?? "") };
         this.agents.set(identity.id, { kind: "ended", record: failed });
         this.persist(failed);
       }
       throw e;
     }
-    const { child, host, t3RequestId } = this.spawnChild(identity, prompt);
+    const { child, host, t3RequestId } = spawned;
     const pidStart = child.pid === undefined ? undefined : inspect(child.pid)?.start;
     // An RPC record leaves host unset, as earlier versions wrote it, so an older pstack can still restore it.
     const record: RunningRecord = { agent: identity, status: "running", pid: child.pid, pidStart, parentPid: process.pid, parentStart: inspect(process.pid)?.start, host: host === "rpc" ? undefined : host, t3RequestId };
@@ -341,6 +347,11 @@ export class AgentRunner {
     // T3 Code runs a task in its thread's folder, so an agent in a worktree must not hand its own agents to T3 Code.
     const env = { [PARENT_SESSION_ENV]: this.ownSessionId, ...(identity.worktree && T3_ENV_REMOVED) };
     const host = identity.host ?? "rpc";
+    const onWorktree = (checkout: HostCheckout) => {
+      identity.hostWorktree = { ...identity.hostWorktree, ...checkout };
+      identity.cwd = checkout.path;
+      this.track(identity.id, {});
+    };
     if (host === "t3") {
       const t3 = t3Session();
       if (!t3) throw new Error(`Agent ${identity.id} runs in T3 Code; message it from a Pi session inside T3 Code.`);
@@ -349,12 +360,12 @@ export class AgentRunner {
         this.track(identity.id, { t3TaskId: taskId });
       };
       const requestId = identity.t3ThreadId ? undefined : randomUUID();
-      const launch = { title: identity.description, model: identity.model, thinking: identity.thinking, threadId: identity.t3ThreadId, requestId, graceMs: this.settings.killGraceMs, onStart };
+      const launch = { title: identity.description, model: identity.model, thinking: identity.thinking, threadId: identity.t3ThreadId, requestId, onWorktree: identity.hostWorktree && onWorktree, graceMs: this.settings.killGraceMs, onStart };
       return { child: new T3Child(t3, launch, identity.t3ThreadId ? prompt : t3Brief(identity, prompt)), host, t3RequestId: requestId };
     }
     // An interactive pi asks whether to trust the project before it reports any status; the parent already decided.
     const interactiveArgs = [...base, ...flags, this.projectTrusted ? "--approve" : "--no-approve"];
-    // A terminal agent's session is a Pi session file, so outside herdr-core or Orca an RPC child resumes it.
+    // A terminal agent's session is a Pi session file, so outside herdr-core, Orca or Rex an RPC child resumes it.
     if (host === "hc" && process.env.HC_TERMINAL_ID) {
       const child = new HcChild(identity.id, command, interactiveArgs, {
         cwd: identity.cwd,
@@ -366,10 +377,26 @@ export class AgentRunner {
       }, prompt);
       return { child, host };
     }
+    const rex = host === "rex" ? rexSession() : undefined;
+    if (rex) {
+      const child = new RexChild(command, interactiveArgs, {
+        session: rex,
+        title: `${identity.description} (${identity.id})`,
+        cwd: identity.cwd,
+        env: { ...env, PI_CODING_AGENT_DIR: this.settings.agentDir },
+        files: join(identity.sessionDir, identity.id),
+        graceMs: this.settings.killGraceMs,
+        transcript: () => sessionFile(identity),
+        onStart: (pid) => this.track(identity.id, { pid, pidStart: inspect(pid)?.start }),
+      }, prompt);
+      return { child, host: "rex" };
+    }
     const orca = host === "orca" ? orcaSession(identity.worktree?.repo ?? projectRoot(identity.cwd)) : undefined;
+    const workspace = identity.hostWorktree?.id;
     if (orca) {
       const child = new OrcaChild(command, interactiveArgs, {
-        session: orca,
+        session: workspace ? { ...orca, worktree: { id: workspace } } : orca,
+        create: identity.hostWorktree && !workspace ? { name: `agent-${identity.id}`, onWorktree } : undefined,
         title: `${identity.description} (${identity.id})`,
         cwd: identity.cwd,
         env: { ...env, PI_CODING_AGENT_DIR: this.settings.agentDir },
@@ -380,6 +407,8 @@ export class AgentRunner {
       }, prompt);
       return { child, host: "orca" };
     }
+    // Its cwd is still the parent's checkout until Orca makes the workspace, so no other host may run it.
+    if (host === "orca" && identity.hostWorktree && !workspace) throw new Error(`Agent ${identity.id} has no Orca workspace yet; message it from a Pi session inside Orca.`);
     const child = new PiChild(command, [...base, "--mode", "rpc", ...flags], { cwd: identity.cwd, env, exitGraceMs: this.settings.exitGraceMs, onActivity: () => this.showStatus() }, prompt);
     return { child, host: "rpc" };
   }
