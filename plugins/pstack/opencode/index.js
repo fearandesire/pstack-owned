@@ -42,6 +42,7 @@ export default {
   async setup(ctx) {
     const skills = readSkills();
     const mandate = readFileSync(join(root, "hooks", "session-start-opencode.md"), "utf8");
+<<<<<<< HEAD
     // OpenCode applies skill transforms only after setup() settles, so awaiting
     // transform() here deadlocks activation and the model catalog request fails
     // with "Location plugins did not finish activating". The session hook
@@ -50,6 +51,14 @@ export default {
     const transformAttempt = Promise.resolve().then(() => ctx.skill.transform((editor) => {
       for (const skill of skills) if (!editor.get(skill.id)) editor.add(skill);
     })).catch((error) => { skillTransformError = error; });
+=======
+    await ctx.skill.transform((editor) => {
+      for (const skill of skills) {
+        if (editor.get(skill.id)) continue;
+        editor.add(skill);
+      }
+    });
+>>>>>>> 98f4ce56eda63d296d038ad96fae152d62b5ee71
     await ctx.session.hook("context", async (event) => {
       await transformAttempt;
       const session = await ctx.session.get({ sessionID: event.sessionID });
